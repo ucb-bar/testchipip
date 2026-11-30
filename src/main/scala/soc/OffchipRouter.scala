@@ -53,7 +53,8 @@ class OffchipRouter(val params: ChipletRoutingParams, val beatBytes: Int = 8)(im
       require(m.forall(_.beatBytes == m.head.beatBytes), "Homogeneous beatBytes required")
       TLSlavePortParameters.v1(
         beatBytes = m.head.beatBytes,
-        managers = unifyManagers(m.map(_.sortedSlaves)),
+        // The router itself denies requests that match no routing table entry
+        managers = unifyManagers(m.map(_.sortedSlaves)).map(_.v1copy(mayDenyGet = true, mayDenyPut = true)),
         endSinkId = m.map(_.endSinkId).max,
         minLatency = m.map(_.minLatency).min,
         responseFields = Nil,
@@ -81,6 +82,11 @@ class OffchipRouterImpl(outer: OffchipRouter) extends LazyModuleImp(outer) {
   val io = IO(new Bundle {
     val chip_id = Output(Vec(nPorts, UInt(outer.params.idWidth.W)))
   })
+
+  // The router only switches the A channel (by address) and merges the D channels, so it
+  // cannot carry TL-C traffic: B/C/E are tied off below.
+  require(!edgeIn.manager.anySupportAcquireB,
+    "OffchipRouter only supports TL-UH (Get/Put); D2D link managers must not support Acquire")
 
   val tableEntries = outer.params.routerParams.tableEntries
   val idWidth = outer.params.idWidth
@@ -118,7 +124,41 @@ class OffchipRouterImpl(outer: OffchipRouter) extends LazyModuleImp(outer) {
   val translation_table = (0 until nPorts).map { i =>
     (tableEntries * regsPerEntry * outer.beatBytes + ((4 + i) * outer.beatBytes)) -> Seq(RegField(idWidth, translation_table_reg(i), RegFieldDesc(s"translation_table_$i", s"Translation table entry $i")))
   }
-  outer.routing_table_node.regmap(mapped_entries ++ chip_id ++ routing_mode ++ bypass_port ++ translation_mode ++ translation_table :_*)
+
+  // Debug CSRs for illegal requests (requests that match no valid routing table entry).
+  // These sit after the translation table, so their offsets depend on nPorts.
+  //   illegal_status : bit 0 is set by any illegal request; write 1 to clear
+  //   illegal_count  : saturating count of illegal requests; writable (write 0 to clear)
+  //   illegal_addr   : address of the most recent illegal request (read-only)
+  //   illegal_opcode : TileLink A opcode of the most recent illegal request (read-only)
+  val illegalCountWidth = 32
+  val illegal_event      = WireInit(false.B) // Pulses once per illegal request
+  val illegal_status_reg = RegInit(0.U(1.W))
+  val illegal_count_reg  = RegInit(0.U(illegalCountWidth.W))
+  val illegal_addr_reg   = RegInit(0.U(addressWidth.W))
+  val illegal_opcode_reg = RegInit(0.U(bundleIn.a.bits.opcode.getWidth.W))
+  require(addressWidth <= outer.beatBytes * 8, "Illegal address CSR must fit in one register")
+
+  // This update is declared before the regmap so that a software write to the counter wins
+  when (illegal_event) {
+    illegal_count_reg  := Mux(illegal_count_reg.andR, illegal_count_reg, illegal_count_reg + 1.U)
+    illegal_addr_reg   := bundleIn.a.bits.address
+    illegal_opcode_reg := bundleIn.a.bits.opcode
+  }
+
+  val debugBase = tableEntries * regsPerEntry * outer.beatBytes + ((4 + nPorts) * outer.beatBytes)
+  val illegal_debug = Seq(
+    (debugBase + 0 * outer.beatBytes) -> Seq(RegField.w1ToClear(1, illegal_status_reg, illegal_event.asUInt,
+      Some(RegFieldDesc("illegal_status", "Set when an illegal request is denied, write 1 to clear")))),
+    (debugBase + 1 * outer.beatBytes) -> Seq(RegField(illegalCountWidth, illegal_count_reg,
+      RegFieldDesc("illegal_count", "Saturating count of denied illegal requests", volatile = true))),
+    (debugBase + 2 * outer.beatBytes) -> Seq(RegField.r(addressWidth, illegal_addr_reg,
+      RegFieldDesc("illegal_addr", "Address of the most recent illegal request", volatile = true))),
+    (debugBase + 3 * outer.beatBytes) -> Seq(RegField.r(illegal_opcode_reg.getWidth, illegal_opcode_reg,
+      RegFieldDesc("illegal_opcode", "A-channel opcode of the most recent illegal request", volatile = true))),
+  )
+
+  outer.routing_table_node.regmap(mapped_entries ++ chip_id ++ routing_mode ++ bypass_port ++ translation_mode ++ translation_table ++ illegal_debug :_*)
 
   // Select offchip port from routing table
   val addr_top_bits = bundleIn.a.bits.address(addressWidth-1, log2Ceil(p(OffchipAddressRange).map(_.base).min)) 
@@ -133,24 +173,35 @@ class OffchipRouterImpl(outer: OffchipRouter) extends LazyModuleImp(outer) {
     }
   }
 
-  val sel = Mux(routing_mode_reg, port_match, bypass_port_reg)
+  // The route is decided on the first beat of a request and held for the rest of the burst,
+  // so a burst is never split if the table is reprogrammed while it is in flight.
+  val (a_first, a_last, _) = edgeIn.firstlast(bundleIn.a)
+
+  val first_sel     = Mux(routing_mode_reg, port_match, bypass_port_reg)
+  val first_illegal = routing_mode_reg && !matches.reduce(_ || _) // No match found (bypass mode routes everything)
+  val burst_sel     = Reg(chiselTypeOf(first_sel))
+  val burst_illegal = Reg(Bool())
+  when (bundleIn.a.fire && a_first) {
+    burst_sel     := first_sel
+    burst_illegal := first_illegal
+  }
+
+  val sel     = Mux(a_first, first_sel, burst_sel)
+  val illegal = Mux(a_first, first_illegal, burst_illegal)
 
   // Assert that only one match is found
   assert(!routing_mode_reg || !bundleIn.a.valid || ((matches.asUInt & (matches.asUInt - 1.U)) === 0.U), "Multiple matches found in routing table") // TODO: check
 
-  // Send an error response if no match is found
-  val illegal = Wire(Bool()) 
-  illegal := bundleIn.a.valid && !matches.reduce(_ || _) && routing_mode_reg
-
+  // Illegal requests are sunk here (never forwarded to a port) and answered with a denied response
   val errActive = RegInit(false.B)
   val errOpcode = Reg(bundleIn.a.bits.opcode.cloneType)
   val errSize   = Reg(bundleIn.a.bits.size.cloneType)
   val errSource = Reg(bundleIn.a.bits.source.cloneType)
 
-  val a_last = edgeIn.last(bundleIn.a)
+  illegal_event := bundleIn.a.fire && a_first && illegal
 
   // Start an error response when we accept the LAST beat of an illegal request
-  when (!errActive && bundleIn.a.fire && a_last && illegal) {
+  when (bundleIn.a.fire && a_last && illegal) {
     errActive := true.B
     errOpcode := bundleIn.a.bits.opcode
     errSize   := bundleIn.a.bits.size
@@ -174,34 +225,32 @@ class OffchipRouterImpl(outer: OffchipRouter) extends LazyModuleImp(outer) {
   // Done when last D beat fires
   when (dErr.fire && d_last) { errActive := false.B }
 
-  // Switch the request to the correct port
+  // Switch the request to the correct port. Nothing is accepted or forwarded while an error
+  // response is pending (only one is tracked at a time).
   bundlesOut.zipWithIndex.foreach { case (out, i) =>
     val selected = i.U === sel
 
-    out.a.valid := bundleIn.a.valid && selected
+    out.a.valid := bundleIn.a.valid && selected && !illegal && !errActive
     out.a.bits := bundleIn.a.bits
 
-    out.c.valid := bundleIn.c.valid && selected
-    out.c.bits  := bundleIn.c.bits
-
-    out.e.valid := bundleIn.e.valid && selected
-    out.e.bits  := bundleIn.e.bits
+    // TL-UH only: no B/C/E traffic
+    out.b.ready := true.B
+    out.c.valid := false.B
+    out.c.bits  := DontCare
+    out.e.valid := false.B
+    out.e.bits  := DontCare
   }
 
-  bundleIn.a.ready := VecInit(bundlesOut.map(_.a.ready))(sel) && !errActive
-  bundleIn.c.ready := VecInit(bundlesOut.map(_.c.ready))(sel)
-  bundleIn.e.ready := VecInit(bundlesOut.map(_.e.ready))(sel)
+  // An illegal request is accepted regardless of the state of any port
+  bundleIn.a.ready := !errActive && (illegal || VecInit(bundlesOut.map(_.a.ready))(sel))
+
+  bundleIn.b.valid := false.B
+  bundleIn.b.bits  := DontCare
+  bundleIn.c.ready := true.B
+  bundleIn.e.ready := true.B
 
   // Arbitrate responses from d channels (locks for the duration of multi-beat messages)
   TLArbiter.robin(edgeIn, bundleIn.d, (bundlesOut.map(_.d) :+ dErr):_*)
-
-  // Arbitrate responses from b channels
-  // TODO: Error checking for coherent requests (coherent requests are currently unsupported)
-  val response_arbiter_b = Module(new RRArbiter(chiselTypeOf(bundleIn.b.bits), nPorts))
-  for (i <- 0 until nPorts) {
-    response_arbiter_b.io.in(i) <> bundlesOut(i).b
-  }
-  bundleIn.b <> Queue(response_arbiter_b.io.out, nPorts)
 
 }
 
