@@ -3,6 +3,10 @@
 #include <stdint.h>
 #include <cassert>
 #include <sys/mman.h>
+#include <cerrno>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <fesvr/memif.h>
 #include <fesvr/elfloader.h>
 
@@ -59,7 +63,14 @@ extern "C" void *memory_init(
     if (backing_mem_data[chip_id].find(mem_base) != backing_mem_data[chip_id].end()) {
       assert(backing_mem_data[chip_id][mem_base].size == mem_size);
     } else {
-      uint8_t* data = (uint8_t*) mmap(NULL, mem_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+      // MAP_NORESERVE: large simulated memories (e.g. 64 GiB for Linux
+      // checkpoints) must not be charged against the host's overcommit
+      // limit; pages are only materialized when touched.
+      uint8_t* data = (uint8_t*) mmap(NULL, mem_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      if (data == MAP_FAILED) {
+        fprintf(stderr, "SimDRAM: mmap of %lld bytes failed: %s\n", mem_size, strerror(errno));
+        abort();
+      }
 
       class loadmem_memif_t : public memif_t {
       public:
