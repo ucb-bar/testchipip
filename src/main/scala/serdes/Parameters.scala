@@ -33,7 +33,8 @@ case class CreditedSourceSyncSerialPhyParams(
   phitWidth: Int = 4,
   flitWidth: Int = 16,
   freqMHz: Int = 100,
+  genClock: Boolean = true,
   flitBufferSz: Int = 16) extends SerialPhyParams {
-  def genIO = new CreditedSourceSyncPhitIO(phitWidth)
+  def genIO = new CreditedSourceSyncPhitIO(phitWidth, genClock=genClock)
 }
 

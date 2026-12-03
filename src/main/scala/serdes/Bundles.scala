@@ -86,7 +86,7 @@ class ValidFlitIO(val flitWidth: Int) extends Bundle {
 
 // A credited flow-control serial interface where all signals are synchronous to
 // a slock provided by the transmitter of that signal
-class CreditedSourceSyncPhitIO(phitWidth: Int) extends ValidPhitIO(phitWidth) with ChipletIO {
+class CreditedSourceSyncPhitIO(phitWidth: Int, val genClock: Boolean = true) extends ValidPhitIO(phitWidth) with ChipletIO {
   val clock_in = Input(Clock())
   val reset_out = Output(AsyncReset())
   val clock_out = Output(Clock())
