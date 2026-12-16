@@ -129,7 +129,7 @@ class SerialTLWrapper(val params: SerialTLParams, val sys_params: OffchipSubsyst
   val serial_tl_clock_freqMHz = params.phyParams match {
     case params: DecoupledInternalSyncSerialPhyParams => Some(params.freqMHz)
     case params: DecoupledExternalSyncSerialPhyParams => None
-    case params: CreditedSourceSyncSerialPhyParams => Some(params.freqMHz)
+    case params: CreditedSourceSyncSerialPhyParams => { if (params.genClock) Some(params.freqMHz) else None }
   }
   val serial_tl_clock_node = serial_tl_clock_freqMHz.map { f =>
     ClockSinkNode(Seq(ClockSinkParameters(take=Some(ClockParameters(f)))))
@@ -171,7 +171,8 @@ class SerialTLWrapperModule(outer: SerialTLWrapper) extends LazyModuleImp(outer)
       phy.io.inner_ser <> outer.serdesser.module.io.ser
     }
     case io: CreditedSourceSyncPhitIO => {
-      val outgoing_clock = outer.serial_tl_clock_node.get.in.head._1.clock
+      val phyParams = outer.params.phyParams.asInstanceOf[CreditedSourceSyncSerialPhyParams]
+      val outgoing_clock = if (phyParams.genClock) outer.serial_tl_clock_node.get.in.head._1.clock else io.clock_in
       val outgoing_reset = ResetCatchAndSync(outgoing_clock, outer.serdesser.module.reset.asBool)
       val incoming_clock = io.clock_in
       val incoming_reset = ResetCatchAndSync(incoming_clock, io.reset_in.asBool)
@@ -310,7 +311,7 @@ trait CanHavePeripheryTLSerial { this: BaseSubsystem =>
     val serial_tl_clock_freqMHz = params.phyParams match {
       case params: DecoupledInternalSyncSerialPhyParams => Some(params.freqMHz)
       case params: DecoupledExternalSyncSerialPhyParams => None
-      case params: CreditedSourceSyncSerialPhyParams => Some(params.freqMHz)
+      case params: CreditedSourceSyncSerialPhyParams => { if (params.genClock) Some(params.freqMHz) else None }
     }
     val serial_tl_clock_node = serial_tl_clock_freqMHz.map { f =>
       serial_tl_domain { ClockSinkNode(Seq(ClockSinkParameters(take=Some(ClockParameters(f))))) }
@@ -352,7 +353,8 @@ trait CanHavePeripheryTLSerial { this: BaseSubsystem =>
           // - serdesser's "Inner clock": synchronizes signals going to the digital logic
           // - outgoing clock: synchronizes signals going out
           // - incoming clock: synchronizes signals coming in
-          val outgoing_clock = serial_tl_clock_node.get.in.head._1.clock
+          val phyParams = params.phyParams.asInstanceOf[CreditedSourceSyncSerialPhyParams]
+          val outgoing_clock = if (phyParams.genClock) serial_tl_clock_node.get.in.head._1.clock else io.clock_in
           val outgoing_reset = ResetCatchAndSync(outgoing_clock, serdesser.module.reset.asBool)
           val incoming_clock = io.clock_in
           val incoming_reset = ResetCatchAndSync(incoming_clock, io.reset_in.asBool)
