@@ -75,9 +75,9 @@ class TSIToTileLinkModule(outer: TSIToTileLink) extends LazyModuleImp(outer) {
   val nextAddr = Cat(beatAddr + 1.U, 0.U(byteAddrBits.W))
 
   val wmask = FillInterleaved(TSI.WIDTH/8, bodyValid)
-  val addr_size = nextAddr - addr
+  val addr_size = beatBytes.U - addr(byteAddrBits - 1, 0)
   val len_size = Cat(len + 1.U, 0.U(log2Ceil(TSI.WIDTH/8).W))
-  val raw_size = Mux(len_size < addr_size, len_size, addr_size)
+  val raw_size = Mux(len_size < addr_size, len_size, addr_size)(byteAddrBits, 0)
   val rsize = MuxLookup(raw_size, byteAddrBits.U)(
     (0 until log2Ceil(beatBytes)).map(i => ((1 << i).U -> i.U)))
 
