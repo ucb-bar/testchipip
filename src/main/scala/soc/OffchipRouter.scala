@@ -38,7 +38,9 @@ class OffchipRouter(val params: ChipletRoutingParams, val beatBytes: Int = 8)(im
       require(m.forall(_.address == m.head.address), "Require homogeneous address ranges")
       require(m.forall(_.regionType == m.head.regionType), "Require homogeneous regionType")
       require(m.forall(_.supports == m.head.supports), "Require homogeneous supported operations")
-      m.head
+      // The router answers a request that misses its table with a denied
+      // response, so every manager it presents may deny.
+      m.head.v1copy(mayDenyGet = true, mayDenyPut = true)
     }.toSeq
   }
 
@@ -138,9 +140,11 @@ class OffchipRouterImpl(outer: OffchipRouter) extends LazyModuleImp(outer) {
   // Assert that only one match is found
   assert(!routing_mode_reg || !bundleIn.a.valid || ((matches.asUInt & (matches.asUInt - 1.U)) === 0.U), "Multiple matches found in routing table") // TODO: check
 
-  // Send an error response if no match is found
-  val illegal = Wire(Bool()) 
-  illegal := bundleIn.a.valid && !matches.reduce(_ || _) && routing_mode_reg
+  // Send an error response if no match is found. A miss is never forwarded:
+  // the router accepts it itself and answers it with a denied response.
+  val miss = !matches.reduce(_ || _) && routing_mode_reg
+  val illegal = Wire(Bool())
+  illegal := bundleIn.a.valid && miss
 
   val errActive = RegInit(false.B)
   val errOpcode = Reg(bundleIn.a.bits.opcode.cloneType)
@@ -178,7 +182,9 @@ class OffchipRouterImpl(outer: OffchipRouter) extends LazyModuleImp(outer) {
   bundlesOut.zipWithIndex.foreach { case (out, i) =>
     val selected = i.U === sel
 
-    out.a.valid := bundleIn.a.valid && selected
+    // Held off during an error response too: bundleIn.a.ready is low then, so a
+    // request offered to a ready port would be sent without being accepted.
+    out.a.valid := bundleIn.a.valid && selected && !miss && !errActive
     out.a.bits := bundleIn.a.bits
 
     out.c.valid := bundleIn.c.valid && selected
@@ -188,7 +194,7 @@ class OffchipRouterImpl(outer: OffchipRouter) extends LazyModuleImp(outer) {
     out.e.bits  := bundleIn.e.bits
   }
 
-  bundleIn.a.ready := VecInit(bundlesOut.map(_.a.ready))(sel) && !errActive
+  bundleIn.a.ready := (miss || VecInit(bundlesOut.map(_.a.ready))(sel)) && !errActive
   bundleIn.c.ready := VecInit(bundlesOut.map(_.c.ready))(sel)
   bundleIn.e.ready := VecInit(bundlesOut.map(_.e.ready))(sel)
 
