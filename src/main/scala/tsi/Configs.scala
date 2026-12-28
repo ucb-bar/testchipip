@@ -8,3 +8,7 @@ import sifive.blocks.devices.uart.{UARTParams}
 class WithUARTTSIClient(initBaudRate: BigInt = BigInt(115200)) extends Config((site, here, up) => {
   case UARTTSIClientKey => Some(UARTTSIClientParams(UARTParams(0, initBaudRate=initBaudRate)))
 })
+
+class WithSPITSIClient extends Config((site, here, up) => {
+  case SPITSIClientKey => Some(SPITSIClientParams())
+})
