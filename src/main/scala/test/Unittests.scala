@@ -16,6 +16,7 @@ import scala.util.Random
 import testchipip.iceblk._
 import testchipip.serdes._
 import testchipip.soc._
+import testchipip.spi._
 import testchipip.util._
 import testchipip.tsi._
 import testchipip.ctc._
@@ -956,6 +957,111 @@ class OffchipRouterTestWrapper(nChips: Int, nPorts: Int, reqsPerChip: Int = 4, t
   io.finished := test.io.finished
 }
 
+class SPITSITest(maxBytes: Int)(implicit p: Parameters) extends LazyModule {
+  val tsi2tl = LazyModule(new TSIToTileLink)
+  val testram = LazyModule(new TLTestRAM(
+    address = AddressSet(0x8000, 0x7fff),
+    beatBytes = 8))
+
+  // The memory is slower than SPI, so requests and replies have to be buffered
+  testram.node := TLBuffer() := TLDelayer(0.99) := tsi2tl.node
+
+  lazy val module = new Impl
+  class Impl extends LazyModuleImp(this) {
+    val io = IO(new SPITSIIO)
+    val spi_to_serial = Module(new SPIToSerial(nEntries = 64, maxBytes))
+    val width_adapter = Module(new SerialWidthAdapter(8, TSI.WIDTH))
+    tsi2tl.module.io.tsi.flipConnect(width_adapter.io.wide)
+    width_adapter.io.narrow.flipConnect(spi_to_serial.io.serial)
+    io.spi <> spi_to_serial.io.spi
+    io.dropped := spi_to_serial.io.dropped
+    io.tsi2tl_state := tsi2tl.module.io.state
+  }
+}
+
+class SPITSITestWrapper(timeout: Int = 1000000)(implicit p: Parameters) extends UnitTest(timeout) {
+  val maxBytes = 256
+  val test = Module(LazyModule(new SPITSITest(maxBytes)).module)
+
+  // The first byte is in the low bits. CSn rises after `bytes` bytes of the reply, or of the frame if there is
+  // no reply. The port then has to show `dropped`, and `reset` resets it before the next frame.
+  case class Frame(request: BigInt, reply: BigInt, bytes: BigInt, dropped: Boolean = false, reset: Boolean = false)
+  def read(addr: BigInt, words: BigInt, data: BigInt = 0) =
+    Frame(((words - 1) << 96) | (addr << 32), (data << 8) | 0x88, 1 + 4 * words)
+  def write(addr: BigInt, words: BigInt, data: BigInt) =
+    Frame((data << 160) | ((words - 1) << 96) | (addr << 32) | 1, 0x88, 1)
+  def silent(frame: Frame, bytes: Int = 2 * maxBytes) = frame.copy(reply = 0, bytes = bytes, dropped = true)
+
+  val rand = new Random(0)
+  val word = BigInt(32, rand)
+  val block = BigInt(8 * maxBytes, rand)
+  val max = maxBytes / 4
+  val readWord = read(0xa004, 1, word)
+  val readBlock = read(0xc004, max, block)
+  val good = Seq(write(0xa004, 1, word), write(0xc004, max, block), readWord, readBlock,
+    readWord.copy(bytes = 4)) // a cut in the last byte of a reply does no harm
+  val bad = Seq(
+    // CSn cuts these off in the header, in the data, where the memory ends, and in the reply
+    silent(write(0x4, 1, word), 8),
+    silent(write(0xffec, max, block), 40),
+    readWord.copy(bytes = 3, dropped = true),
+    readBlock.copy(bytes = 2, dropped = true),
+    // These are too long. No memory is at 0x4, so the TileLink monitor stops the test if one gets there.
+    silent(write(0x4, max + 1, block)),
+    silent(write(0x4, 2 * max, block)),
+    silent(read(0x4, max + 1)),
+    silent(read(0x4, (BigInt(1) << 32) + 1)))
+  // After a bad frame the port ignores a write until it is reset
+  val frames = good ++ bad.flatMap(Seq(_, silent(write(0xc004, max, 0), 128).copy(reset = true), readBlock))
+
+  val s_idle :: s_frame :: s_gap :: s_done :: Nil = Enum(4)
+  val state = RegInit(s_idle)
+  val index = RegInit(0.U(log2Ceil(frames.size).W))
+  val request = VecInit(frames.map(_.request.U))(index)
+  val reply = VecInit(frames.map(_.reply.U))(index)
+  val bytes = VecInit(frames.map(_.bytes.U))(index)
+  val dropped = VecInit(frames.map(_.dropped.B))(index)
+  val resets = VecInit(frames.map(_.reset.B))(index)
+
+  val sck = RegInit(false.B)
+  val (bit, byteDone) = Counter(sck, 8)
+  val sent = RegInit(0.U(16.W))
+  val received = RegInit(0.U(16.W))
+  val rx = Reg(UInt(8.W))
+  test.io.spi.csn := RegNext(state =/= s_frame, true.B)
+  test.io.spi.sck := sck
+  test.io.spi.mosi := (request >> Cat(sent, 7.U - bit))(0)
+  when (state === s_frame && !test.io.spi.csn) {
+    sck := !sck
+    when (!sck) { rx := Cat(rx, test.io.spi.miso) }
+    assert(!sck || test.io.spi.miso === rx(0), "SPITSITest: MISO changed while SCK is high")
+  }
+  when (byteDone) {
+    val replying = received =/= 0.U || rx =/= 0.U
+    assert(!replying || (reply =/= 0.U && rx === (reply >> (received << 3))(7, 0)), "SPITSITest: Wrong reply")
+    sent := sent + 1.U
+    received := received + replying
+    when (Mux(reply === 0.U, sent + 1.U, received + replying) === bytes) { state := s_gap }
+  }
+
+  // CSn is high for the 12 clocks that the README asks for, between frames and after a reset
+  when (state === s_idle && ShiftRegister(io.start, 12, false.B, true.B)) { state := s_frame }
+  val timer = RegInit(0.U(5.W))
+  test.reset := reset.asBool || (resets && timer > 11.U && timer < 17.U)
+  when (state === s_gap) {
+    timer := timer + 1.U
+    when (timer === 11.U) { assert(test.io.dropped === dropped, "SPITSITest: Wrong dropped") }
+    when (timer === Mux(resets, 27.U, 11.U)) {
+      timer := 0.U
+      sent := 0.U
+      received := 0.U
+      index := index + 1.U
+      state := Mux(index === (frames.size - 1).U, s_done, s_frame)
+    }
+  }
+  io.finished := state === s_done
+}
+
 object TestChipUnitTests {
   def apply(implicit p: Parameters): Seq[UnitTest] =
     Seq(
@@ -969,6 +1075,7 @@ object TestChipUnitTests {
       Module(new TLRingNetworkTestWrapper),
       Module(new TLCTCTestWrapper(CreditedSourceSyncSerialPhyParams(flitWidth = 32, phitWidth = 4), 20000)),
       Module(new OffchipRouterTestWrapper(nChips = 4, nPorts = 2)),
-      Module(new OffchipRouterTestWrapper(nChips = 8, nPorts = 3, reqsPerChip = 8))
+      Module(new OffchipRouterTestWrapper(nChips = 8, nPorts = 3, reqsPerChip = 8)),
+      Module(new SPITSITestWrapper)
     )
 }

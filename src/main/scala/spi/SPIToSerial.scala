@@ -3,7 +3,6 @@ package testchipip.spi
 import chisel3._
 import chisel3.util._
 import freechips.rocketchip.util._
-import sifive.blocks.devices.uart._
 import testchipip.serdes.{SerialIO}
 
 class SPISubordinateIO extends Bundle {
@@ -13,163 +12,101 @@ class SPISubordinateIO extends Bundle {
   val csn  = Input(Bool())
 }
 
-class SPITx extends Module {
-  val io = IO(new Bundle {
-    val tx_dat = Flipped(Decoupled(UInt(8.W)))
-    val tx_bit = Output(Bool())
-  })
-
-  val tx_cntr = RegInit(0.U(3.W))
-  val tx_reg = RegInit(0.U(8.W))
-  io.tx_bit := tx_reg(7)
-  tx_cntr := tx_cntr + 1.U
-
-  when (tx_cntr === 7.U) {
-    io.tx_dat.ready := 1.B
-    when (io.tx_dat.valid) {
-      tx_reg := io.tx_dat.bits
-    }.otherwise {
-      tx_reg := 0.U
-    }
-  }.otherwise {
-    io.tx_dat.ready := 0.B
-    tx_reg := tx_reg << 1.U
-  }
-}
-
-class SPIRx extends Module {
-  val io = IO(new Bundle {
-    val rx_dat = Decoupled(UInt(8.W))
-    val rx_bit = Input(Bool())
-  })
-
-  val rx_cntr = RegInit(0.U(3.W))
-  val rx_reg = RegInit(0.U(8.W))
-  val rx_val_reg = RegInit(false.B)
-
-  rx_reg := (rx_reg << 1) | io.rx_bit
-  rx_cntr := rx_cntr + 1.U
-  io.rx_dat.valid := rx_val_reg
-
-  io.rx_dat.bits := rx_reg
-  when (rx_cntr === 7.U) {
-    rx_val_reg := 1.B
-  }.otherwise {
-    rx_val_reg := 0.B
-  }
-}
-
-class SPIToSerial(nEntries: Int) extends Module {
+class SPIToSerial(nEntries: Int, maxBytes: Int = 4096) extends Module {
   val io = IO(new Bundle {
     val spi = new SPISubordinateIO
     val serial = new SerialIO(8)
-    val dropped = Output(Bool()) // No flow control, so dropping a beat means we're screwed
+    val dropped = Output(Bool())
   })
 
+  val headerSize = 20
+  val rxclk = io.spi.sck.asClock
+  val txclk = (!io.spi.sck).asClock
   val spi_rst = io.spi.csn.asAsyncReset
-  // Handle Clock domain crossing from SPI to Uncore domain
-  val rxq = Module(new AsyncQueue(UInt(8.W), new AsyncQueueParams(depth=nEntries)))
-  val txq = Module(new AsyncQueue(UInt(8.W), new AsyncQueueParams(depth=nEntries)))
-
-  val txclk = (~io.spi.sck).asClock
-  val rxclk = (io.spi.sck).asClock
+  val rxq = Module(new AsyncQueue(UInt(8.W), AsyncQueueParams(depth = nEntries)))
+  val txq = Module(new AsyncQueue(UInt(9.W), AsyncQueueParams(depth = nEntries)))
   rxq.io.enq_clock := rxclk
-  rxq.io.enq_reset := false.B
+  rxq.io.enq_reset := reset
   rxq.io.deq_clock := clock
   rxq.io.deq_reset := reset
-
   txq.io.enq_clock := clock
   txq.io.enq_reset := reset
   txq.io.deq_clock := txclk
-  txq.io.deq_reset := false.B
-  
-  // Connect to TSI
-  val dropped = RegInit(false.B)
-  io.dropped := dropped
-  
-  // Tx State Machine
-  val s_tx_idle :: s_tx_transmit :: Nil = Enum(2)
-  val tx_state = RegInit(s_tx_idle)
+  txq.io.deq_reset := reset
 
-  when (tx_state === s_tx_idle) {
-    txq.io.enq.bits := 0x88.U //Magic TX Start Pattern
-    io.serial.in.ready := false.B //We don't transmit TSI's bits until we've sent the start pattern
-    when (io.serial.in.valid) {
-        txq.io.enq.valid := true.B
-        tx_state := s_tx_transmit
-    }.otherwise {
-        txq.io.enq.valid := false.B
-    }
-  }.otherwise { // Once we've sent the magic packet, just shift out the TSI packets as normal
-    txq.io.enq <> io.serial.in
-  }
-
-  when (io.spi.csn) {
-    tx_state := s_tx_idle
-  }
-
-  withClockAndReset(txclk, spi_rst) {
-    val txm = Module(new SPITx)
-    io.spi.miso := txm.io.tx_bit
-    txm.io.tx_dat <> txq.io.deq
-    //dontTouch(txm.io)
-  }
-
+  // Pass on the request, but not the bytes that the host clocks after it to get the reply
   withClockAndReset(rxclk, spi_rst) {
-    val rxm = Module(new SPIRx)
-    io.serial.out <> rxq.io.deq
-    rxq.io.enq <> rxm.io.rx_dat
+    val (_, lastBit) = Counter(true.B, 8)
+    val data = Reg(UInt(8.W))
+    data := Cat(data(6, 0), io.spi.mosi)
 
-    // RX State Machine
-    val s_rx_header :: s_rx_readlen :: s_rx_data :: s_rx_done :: Nil = Enum(4)
-    val tsi_read :: tsi_write :: Nil = Enum(2)
-    val rx_state = RegInit(s_rx_header)
-    val tsi_operation = RegInit(tsi_read)
-    val packet_cntr = RegInit(0.U(64.W))
-    val data_size = RegInit(VecInit(Seq.fill(8)(0.U(8.W))))
-
-    when (rxm.io.rx_dat.valid) {
-        packet_cntr := packet_cntr + 1.U
-
-        // | CMD | ADDR % 32 | ADDR >> 32 | LEN % 32 | LEN >> 32 | DATA CHUNK 1 | DATA CHUNK 2 | ... | All chunks 32 bits
-        when (rx_state === s_rx_header) {
-            when (packet_cntr === 0.U) {
-                when (rxm.io.rx_dat.bits === 0.U) { // For now only support read/write TSI commands so we only read the least significant command byte
-                    tsi_operation := tsi_read
-                }.otherwise {
-                    tsi_operation := tsi_write
-                }
-            }.elsewhen (packet_cntr === 11.U) {
-                rx_state := s_rx_readlen
-                packet_cntr := 0.U
-            }
-        }.elsewhen (rx_state === s_rx_readlen) {
-            when (packet_cntr === 0.U) {
-                data_size(packet_cntr) := rxm.io.rx_dat.bits
-            }.otherwise {
-                data_size(packet_cntr) := rxm.io.rx_dat.bits
-            }
-            when (packet_cntr === 7.U) {
-                when (tsi_operation === tsi_read) {
-                    rx_state := s_rx_done
-                }.otherwise {
-                    rx_state := s_rx_data
-                }
-                packet_cntr := 0.U
-            }
-        }.elsewhen (rx_state === s_rx_data) {
-            when ((packet_cntr >> 2.U === data_size.asUInt) && (packet_cntr(1, 0)).andR) {
-                rx_state := s_rx_done
-            }
-        }.otherwise {
-            rxq.io.enq.valid := false.B
-        }
+    val count = RegInit(0.U(log2Ceil(headerSize + maxBytes + 1).W))
+    val write = Reg(Bool())
+    val len = Reg(UInt(64.W))
+    val inHeader = count < headerSize.U
+    val offset = count - headerSize.U
+    val inData = write && offset < maxBytes.U && (offset >> 2) <= len
+    rxq.io.enq.valid := RegNext(lastBit, false.B) && (inHeader || inData)
+    rxq.io.enq.bits := data
+    when (rxq.io.enq.valid) {
+      assert(rxq.io.enq.ready)
+      count := count + 1.U
+      when (count === 0.U) { write := data =/= 0.U }
+      when (inHeader) { len := Cat(data, len(63, 8)) }
     }
+  }
 
+  // SPI has no flow control, so whole requests and replies are buffered
+  val rxBuf = Queue(rxq.io.deq, headerSize + maxBytes)
+  val rspBuf = Module(new Queue(UInt(8.W), maxBytes))
+  rspBuf.io.enq <> io.serial.in
 
-    rxm.io.rx_bit := io.spi.mosi
-    when (rxq.io.enq.valid) { assert(rxq.io.enq.ready) }
-    when (rxq.io.enq.valid && !rxq.io.enq.ready) { dropped := true.B } // no flow control FIXME: figure out what this elaborates to
-    //dontTouch(rxm.io)
+  // A frame that is too long, or that CSn cuts off, silences the port until reset. The last header byte of
+  // a frame that is too long is held back, so TSI never acts on it.
+  val hdrBytes = RegInit(0.U(log2Ceil(headerSize + 1).W))
+  val len = Reg(UInt(64.W))
+  val nextLen = Cat(rxBuf.bits, len(63, 8))
+  val lastHdrByte = hdrBytes === (headerSize - 1).U
+  val tooLong = rxBuf.valid && lastHdrByte && nextLen >= (maxBytes / 4).U
+  val cutOff = SynchronizerShiftReg(io.spi.csn, 3) && hdrBytes =/= 0.U
+  val dropped = RegInit(false.B)
+  when (tooLong || cutOff) { dropped := true.B }
+  io.dropped := dropped
+  io.serial.out.valid := rxBuf.valid && !tooLong && !dropped
+  io.serial.out.bits := rxBuf.bits
+  rxBuf.ready := io.serial.out.ready || dropped
+
+  val left = Reg(UInt(log2Ceil(maxBytes + 1).W)) // write data to forward or read data to collect
+  when (io.serial.out.fire && hdrBytes =/= headerSize.U) {
+    hdrBytes := hdrBytes + 1.U
+    len := nextLen
+    when (lastHdrByte) { left := (nextLen +& 1.U) << 2 }
+  }.elsewhen (io.serial.out.fire || io.serial.in.fire) {
+    left := left - 1.U
+  }
+
+  // The reply is 0x88 and any read data. Bit 8 marks its last byte.
+  val replying = hdrBytes === headerSize.U && left === 0.U
+  val marked = RegInit(false.B)
+  txq.io.enq.valid := replying && (!marked || rspBuf.io.deq.valid)
+  txq.io.enq.bits := Mux(marked,
+    Cat(rspBuf.io.count === 1.U, rspBuf.io.deq.bits),
+    Cat(rspBuf.io.count === 0.U, 0x88.U(8.W)))
+  rspBuf.io.deq.ready := replying && marked && txq.io.enq.ready
+  when (txq.io.enq.fire) { marked := true.B }
+
+  val sent = withClockAndReset(txclk, spi_rst) {
+    val (_, lastBit) = Counter(true.B, 8)
+    val data = RegInit(0.U(8.W))
+    data := Mux(lastBit, Mux(txq.io.deq.valid, txq.io.deq.bits(7, 0), 0.U), data << 1)
+    io.spi.miso := data(7) && !dropped
+    txq.io.deq.ready := lastBit
+    val sent = RegInit(false.B)
+    when (txq.io.deq.fire && txq.io.deq.bits(8)) { sent := true.B }
+    sent
+  }
+  when (SynchronizerShiftReg(sent, 3)) {
+    hdrBytes := 0.U
+    marked := false.B
   }
 }
