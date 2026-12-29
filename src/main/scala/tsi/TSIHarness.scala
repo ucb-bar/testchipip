@@ -2,6 +2,7 @@ package testchipip.tsi
 
 import chisel3._
 import chisel3.util._
+import chisel3.experimental.dataview._
 import org.chipsalliance.cde.config.{Parameters, Field}
 import freechips.rocketchip.subsystem._
 import freechips.rocketchip.tilelink._
@@ -121,20 +122,49 @@ class SerialRAM(tl_serdesser: TLSerdesser, params: SerialTLParams)(implicit p: P
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {
     val io = IO(new Bundle {
-      val ser = new DecoupledPhitIO(params.phyParams.phitWidth)
+      val ser = params.phyParams match {
+        case params: DecoupledExternalSyncSerialPhyParams => new DecoupledPhitIO(params.phitWidth)
+        case params: CreditedSourceSyncSerialPhyParams => new CreditedSourceSyncPhitIO(params.phitWidth)
+      }
       val tsi = tsi2tl.map(_ => new TSIIO)
       val tsi2tl_state = Output(UInt())
     })
 
-    val phy = Module(new DecoupledSerialPhy(5, params.phyParams))
-    phy.io.outer_clock := clock
-    phy.io.outer_reset := reset
-    phy.io.inner_clock := clock
-    phy.io.inner_reset := reset
-    phy.io.outer_ser <> io.ser
-    for (i <- 0 until 5) {
-      serdesser.module.io.ser(i) <> phy.io.inner_ser(i)
+    params.phyParams match {
+      case params: DecoupledExternalSyncSerialPhyParams => {
+        val phy = Module(new DecoupledSerialPhy(5, params))
+        phy.io.outer_clock := clock
+        phy.io.outer_reset := reset
+        phy.io.inner_clock := clock
+        phy.io.inner_reset := reset
+        phy.io.outer_ser <> io.ser
+
+        for (i <- 0 until 5) {
+          serdesser.module.io.ser(i) <> phy.io.inner_ser(i)
+        }
+      }
+
+      case params: CreditedSourceSyncSerialPhyParams => {
+        val phy = Module(new CreditedSerialPhy(5, params))
+        val serializerIO = io.ser.asInstanceOf[CreditedSourceSyncPhitIO]
+
+        serializerIO.clock_out := clock
+        serializerIO.reset_out := reset.asAsyncReset
+
+        phy.io.incoming_clock := serializerIO.clock_in
+        phy.io.incoming_reset := ResetCatchAndSync(serializerIO.clock_in, serializerIO.reset_in.asBool)
+        phy.io.outgoing_clock := clock
+        phy.io.outgoing_reset := ResetCatchAndSync(clock, reset.asBool)
+        phy.io.inner_clock := serdesser.module.clock
+        phy.io.inner_reset := serdesser.module.reset
+        phy.io.outer_ser <> serializerIO.viewAsSupertype(new ValidPhitIO(params.phitWidth))
+
+        for (i <- 0 until 5) {
+          serdesser.module.io.ser(i) <> phy.io.inner_ser(i)
+        }
+      }
     }
+
     io.tsi.foreach(_ <> tsi2tl.get.module.io.tsi)
     io.tsi2tl_state := tsi2tl.map(_.module.io.state).getOrElse(0.U(1.W))
 
